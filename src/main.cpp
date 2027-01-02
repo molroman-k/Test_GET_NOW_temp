@@ -6,6 +6,10 @@
 #include <Wire.h>
 #include <Adafruit_BME280.h>
 
+extern "C" {
+#include "user_interface.h"   // [FIX] для wifi_set_channel / wifi_get_channel
+}
+
 // ================= ПИНЫ И КОНСТАНТЫ =================
 #define CONFIG_BTN_PIN   D6     // Кнопка входа в режим настройки (замыкать на GND)
 #define LED_PIN          LED_BUILTIN
@@ -33,7 +37,9 @@ typedef struct __attribute__((packed)) {
 DeviceConfig cfg;
 ESP8266WebServer server(80);
 Adafruit_BME280 bme;
+bool bmeReady = false;
 volatile bool sendCompleted = false;
+volatile uint8_t lastSendStatus = 0xFF;
 unsigned long setupStartTime = 0;
 
 void loadConfig() {
@@ -57,13 +63,46 @@ void saveConfig() {
     EEPROM.commit();
 }
 
-// Заглушка измерения напряжения (позже заменим на чтение A0 с резистором 100-150 кОм)
+bool initBME() {
+    Wire.begin(D2, D1);
+    Wire.setClock(400000);
+    if (bme.begin(0x76, &Wire) || bme.begin(0x77, &Wire)) {
+        bme.setSampling(
+            Adafruit_BME280::MODE_FORCED,
+            Adafruit_BME280::SAMPLING_X1,
+            Adafruit_BME280::SAMPLING_X1,
+            Adafruit_BME280::SAMPLING_X1,
+            Adafruit_BME280::FILTER_OFF
+        );
+        bmeReady = true;
+        return true;
+    }
+    bmeReady = false;
+    return false;
+}
+
+// ================= ИЗМЕРЕНИЕ НАПРЯЖЕНИЯ БАТАРЕИ =================
+// Wemos D1 mini: встроенный делитель R1=220к, R2=100к (коэф. 3.2)
+// Добавлен внешний резистор 100к последовательно с батареей на A0.
+// Итоговый коэффициент: (220 + 100 + 100) / 100 = 4.2
+// Напряжение на ADC: 0..1.0 В  →  напряжение батареи: 0..4.2 В
+#define BAT_ADC_PIN        A0
+#define BAT_DIVIDER_RATIO  4.065f      // калибровочный коэффициент (подобрать по мультиметру)
+#define BAT_SAMPLES        20        // усреднение для подавления шума ADC
+
 float readBatteryVoltage() {
-    return 4.20f;
+    uint32_t sum = 0;
+    for (int i = 0; i < BAT_SAMPLES; i++) {
+        sum += analogRead(BAT_ADC_PIN);
+        delay(2);
+    }
+    float adc = (float)sum / BAT_SAMPLES;          // 0..1023
+    float v_adc = adc / 1023.0f;                   // 0..1.0 В
+    return v_adc * BAT_DIVIDER_RATIO;              // 0..4.2 В
 }
 
 void goToSleep() {
-    digitalWrite(LED_PIN, HIGH); // Выключаем встроенный светодиод (активный LOW)
+    digitalWrite(LED_PIN, HIGH);
     ESP.deepSleep((uint64_t)cfg.sleepSeconds * 1000000ULL, WAKE_RF_DEFAULT);
 }
 
@@ -79,21 +118,47 @@ bool parseMac(const String& str, uint8_t* mac) {
 }
 
 void handleRoot() {
+    setupStartTime = millis();
+
     char macStr[18];
     snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
              cfg.receiverMac[0], cfg.receiverMac[1], cfg.receiverMac[2],
              cfg.receiverMac[3], cfg.receiverMac[4], cfg.receiverMac[5]);
 
+    String sensorBlock;
+    if (bmeReady || initBME()) {
+        bme.takeForcedMeasurement();
+        float t = bme.readTemperature();
+        float h = bme.readHumidity();
+        float p = bme.readPressure() / 133.3223684f;
+
+        sensorBlock = "<div class='card ok'><b>Текущие показания BME280:</b><br>"
+                      "Температура: <b>" + String(t, 2) + " &deg;C</b><br>"
+                      "Влажность: <b>" + String(h, 1) + " %</b><br>"
+                      "Давление: <b>" + String(p, 1) + " мм рт. ст.</b><br>"
+                      "АКБ: <b>" + String(readBatteryVoltage(), 2) + " В</b> "
+                      "<a href='/' style='float:right;color:#155724;'>Обновить</a></div>";
+    } else {
+        sensorBlock = "<div class='card err'><b>BME280 не обнаружен!</b><br>"
+                      "Проверьте подключение D1 (SCL), D2 (SDA) и 3V3. "
+                      "<a href='/' style='float:right;color:#721c24;'>Повторить</a></div>";
+    }
+
     String html = F("<!DOCTYPE html><html><head><meta charset='utf-8'>"
                     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
                     "<title>Настройка датчика</title>"
                     "<style>body{font-family:sans-serif;max-width:400px;margin:20px auto;padding:15px;background:#f4f4f9;}"
-                    "h2{color:#333;}label{display:block;margin-top:12px;font-weight:bold;}"
+                    "h2{color:#333;margin-bottom:12px;}label{display:block;margin-top:12px;font-weight:bold;}"
                     "input{width:100%;padding:8px;margin-top:4px;box-sizing:border-box;border:1px solid #ccc;border-radius:4px;}"
                     "button{margin-top:20px;width:100%;padding:12px;background:#28a745;color:#fff;border:none;border-radius:4px;font-size:16px;cursor:pointer;}"
+                    ".card{padding:12px;border-radius:6px;margin-bottom:15px;line-height:1.6;font-size:14px;}"
+                    ".ok{background:#d4edda;color:#155724;border:1px solid #c3e6cb;}"
+                    ".err{background:#f8d7da;color:#721c24;border:1px solid #f5c6cb;}"
                     "</style></head><body>"
-                    "<h2>Датчик температуры (ESP-NOW)</h2>"
-                    "<form action='/save' method='POST'>");
+                    "<h2>Датчик температуры (ESP-NOW)</h2>");
+
+    html += sensorBlock;
+    html += F("<form action='/save' method='POST'>");
 
     html += "<label>MAC-адрес контроллера ESP32:</label>";
     html += "<input type='text' name='mac' value='" + String(macStr) + "' required>";
@@ -128,6 +193,7 @@ void handleSave() {
 
 void startConfigPortal() {
     pinMode(LED_PIN, OUTPUT);
+    initBME();
     WiFi.mode(WIFI_AP);
     WiFi.softAP("RoomSensor_Setup");
 
@@ -137,28 +203,18 @@ void startConfigPortal() {
     setupStartTime = millis();
 }
 
-void onDataSent(uint8_t *mac_addr, uint8_t sendStatus) {
-    sendCompleted = true;
-}
-
+// ================== ОТПРАВКА ESP-NOW ==================
 void sendSensorDataAndSleep() {
-    Wire.begin(D2, D1);
-    Wire.setClock(400000);
+    Serial.begin(115200);
+    delay(50); // [FIX] дать UART «устояться» после deep sleep
+    Serial.println("\n[SENSOR] Wake up!");
 
     SensorPacket packet;
     packet.sensorId = cfg.sensorId;
     packet.batteryVoltage = readBatteryVoltage();
 
-    if (bme.begin(0x76, &Wire) || bme.begin(0x77, &Wire)) {
-        bme.setSampling(
-            Adafruit_BME280::MODE_FORCED,
-            Adafruit_BME280::SAMPLING_X1,
-            Adafruit_BME280::SAMPLING_X1,
-            Adafruit_BME280::SAMPLING_X1,
-            Adafruit_BME280::FILTER_OFF
-        );
+    if (initBME()) {
         bme.takeForcedMeasurement();
-
         packet.temperature = bme.readTemperature();
         packet.humidity    = bme.readHumidity();
         packet.pressure    = bme.readPressure() / 133.3223684f;
@@ -168,26 +224,62 @@ void sendSensorDataAndSleep() {
         packet.pressure    = -1.0f;
     }
 
+    // [FIX] Диагностика размера пакета — должен быть 17 байт на обоих концах
+    Serial.printf("[SENSOR] sizeof(SensorPacket) = %u байт\n", (unsigned)sizeof(SensorPacket));
+
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     WiFi.disconnect();
+
+    // [FIX] Надёжная установка канала:
+    //  - wifi_set_channel() работает только когда radio активен (promiscuous ON)
+    //  - НЕ выключаем promiscuous до окончания отправки — иначе канал может сброситься
+    wifi_promiscuous_enable(1);
     wifi_set_channel(cfg.wifiChannel);
+    delay(30); // [FIX] даём радио перестроиться на канал
+
+    Serial.printf("[SENSOR] Target MAC: %02X:%02X:%02X:%02X:%02X:%02X | Ch(want)=%d Ch(real)=%d\n",
+                  cfg.receiverMac[0], cfg.receiverMac[1], cfg.receiverMac[2],
+                  cfg.receiverMac[3], cfg.receiverMac[4], cfg.receiverMac[5],
+                  cfg.wifiChannel, wifi_get_channel());
 
     if (esp_now_init() == 0) {
         esp_now_set_self_role(ESP_NOW_ROLE_CONTROLLER);
-        esp_now_register_send_cb(onDataSent);
-        esp_now_add_peer(cfg.receiverMac, ESP_NOW_ROLE_SLAVE, cfg.wifiChannel, NULL, 0);
 
+        // [FIX] сохраняем статус в отдельную переменную, чтобы залогировать
+        esp_now_register_send_cb([](uint8_t *mac, uint8_t status) {
+            lastSendStatus = status;
+            sendCompleted = true;
+        });
+
+        // [FIX] Явно задаём канал пира (не 0!) и роль COMBO
+        esp_now_add_peer(cfg.receiverMac, ESP_NOW_ROLE_COMBO, cfg.wifiChannel, NULL, 0);
         esp_now_send(cfg.receiverMac, (uint8_t *)&packet, sizeof(packet));
 
+        // [FIX] Увеличенный таймаут ожидания (50 → 500 мс)
         unsigned long startWait = millis();
-        while (!sendCompleted && (millis() - startWait < 30)) {
+        while (!sendCompleted && (millis() - startWait < 500)) {
             delay(1);
         }
+
+        if (sendCompleted) {
+            Serial.printf("[SENSOR] Send status: %u (%s)\n",
+                          lastSendStatus,
+                          lastSendStatus == 0 ? "DELIVERED" : "FAIL");
+        } else {
+            Serial.println("[SENSOR] Send TIMEOUT (no callback)");
+        }
+    } else {
+        Serial.println("[SENSOR] esp_now_init() FAILED");
     }
 
+    // [FIX] Теперь можно выключить promiscuous
+    wifi_promiscuous_enable(0);
+
+    Serial.flush();
     goToSleep();
 }
+
 
 void setup() {
     loadConfig();
